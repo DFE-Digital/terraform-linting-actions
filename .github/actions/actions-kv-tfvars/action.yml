@@ -1,0 +1,184 @@
+name: Terraform actions
+description: 'Run terraform plan, apply, or destroy for a repository with tfvars stored in key vault for a specific workspace'
+
+inputs:
+  entrypoint:
+    description: 'The entry point for the Terraform code'
+    default: './terraform'
+    required: false
+  TERRAFORM_ACTION:
+    description: 'The Terraform action to perform (plan, apply, or destroy)'
+    required: true
+    default: 'plan'
+  TERRAFORM_ENV:
+    description: "Select the Terraform workspace (development, test, production)"
+    required: true
+    default: 'development'
+  AZURE_KEYVAULT_TFVARS_RESOURCE_GROUP:
+    description: 'The resource group of the Azure Key Vault'
+    required: true
+  AZURE_KEYVAULT_TFVARS_NAME:
+    description: 'The name of the Azure Key Vault'
+    required: true
+  AZURE_SUBSCRIPTION_ID:
+    description: 'Azure service principal or managed identity subscription ID when using OIDC'
+    required: true
+  AZURE_TENANT_ID:
+    description: 'Azure service principal or managed identity tenant ID when using OIDC'
+    required: true
+  AZURE_CLIENT_ID:
+    description: 'Azure service principal or managed identity client ID when using OIDC'
+    required: true
+  TERRAFORM_BACKEND_VARS:
+    description: 'Terraform backend variables'
+    required: true
+  TERRAFORM_STATE_STORAGE_ACCOUNT_NAME:
+    description: 'The name of the Terraform state storage account'
+    required: true
+  TERRAFORM_STATE_RESOURCE_GROUP:
+    description: 'The resource group of the Terraform state'
+    required: true
+
+runs:
+  using: 'composite'
+  outputs:
+    ENVIRONMENT: ${{ steps.var.outputs.ENVIRONMENT }}
+    TF_VERSION: ${{ steps.var.outputs.TF_VERSION }}
+    TF_WORKSPACE: ${{ steps.var.outputs.TF_WORKSPACE }}
+    TFVARS_NAME: ${{ steps.var.outputs.TFVARS_NAME }}
+  steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ github.ref }}
+
+    - name: Environment variable setup
+      id: var
+      env:
+        INPUT_ENVIRONMENT: ${{ inputs.TERRAFORM_ENV }}
+      shell: bash
+      working-directory: ${{ inputs.entrypoint }}
+      run: |
+        ENVIRONMENT=${INPUT_ENVIRONMENT:-"development"}
+        DOTFILE_VERSION=$(cat .terraform-version)
+        case "$ENVIRONMENT" in
+          "development")
+            TF_WORKSPACE="Dev"
+            ;;
+          "test")
+            TF_WORKSPACE="Test"
+            ;;
+          "production")
+            TF_WORKSPACE="Prod"
+            ;;
+          *)
+            TF_WORKSPACE="Dev"
+            ;;
+        esac
+
+        TFVARS_NAME="${TF_WORKSPACE,,}.tfvars"
+        echo "ENVIRONMENT=${ENVIRONMENT,,}" >> "$GITHUB_OUTPUT"
+        echo "TF_VERSION=$DOTFILE_VERSION" >> "$GITHUB_OUTPUT"
+        echo "TF_WORKSPACE=$TF_WORKSPACE" >> "$GITHUB_OUTPUT"
+        echo "TFVARS_NAME=$TFVARS_NAME" >> "$GITHUB_OUTPUT"
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v4
+      with:
+        terraform_version: ${{ steps.var.outputs.TF_VERSION }}
+        terraform_wrapper: false
+
+    - name: Azure OIDC login
+      uses: azure/login@v3
+      with:
+        tenant-id: ${{ inputs.AZURE_TENANT_ID }}
+        subscription-id: ${{ inputs.AZURE_SUBSCRIPTION_ID }}
+        client-id: ${{ inputs.AZURE_CLIENT_ID }}
+
+    - name: Grab tfvars for the environment
+      uses: azure/cli@v2
+      with:
+        azcliversion: 2.64.0
+        inlineScript: |
+          az keyvault update \
+            --resource-group "${{ inputs.AZURE_KEYVAULT_TFVARS_RESOURCE_GROUP }}" \
+            --name "${{ inputs.AZURE_KEYVAULT_TFVARS_NAME }}" \
+            --default-action Allow \
+            --output none &&
+          az keyvault secret download \
+            --file "${{ inputs.entrypoint }}/${{ steps.var.outputs.TFVARS_NAME }}" \
+            --name "${{ steps.var.outputs.TFVARS_NAME }}" \
+            --vault-name "${{ inputs.AZURE_KEYVAULT_TFVARS_NAME }}" \
+            --encoding base64
+      
+    - name: Grab backend
+      env:
+        TERRAFORM_BACKEND_VARS: ${{ inputs.TERRAFORM_BACKEND_VARS }}
+      run: printf '%s\n' "$TERRAFORM_BACKEND_VARS" >> ./backend.vars
+      shell: bash
+      working-directory: ${{ inputs.entrypoint }}  
+
+    - name: Unlock state container
+      uses: azure/cli@v2
+      with:
+        azcliversion: 2.64.0
+        inlineScript: |
+          az storage account update \
+            --resource-group "${{ inputs.TERRAFORM_STATE_RESOURCE_GROUP }}" \
+            --name "${{ inputs.TERRAFORM_STATE_STORAGE_ACCOUNT_NAME }}" \
+            --default-action Allow \
+            --output none && echo "[i] Waiting 30s for network ACLs to update" && sleep 30
+
+    - name: Init
+      run: terraform init -backend-config=./backend.vars -input=false
+      shell: bash
+      working-directory: ${{ inputs.entrypoint }}
+
+    - name: Set workspace
+      run: terraform workspace select ${{ steps.var.outputs.TF_WORKSPACE }}
+      shell: bash
+      working-directory: ${{ inputs.entrypoint }}
+
+    - name: Plan
+      if: ${{ inputs.TERRAFORM_ACTION == 'plan' || inputs.TERRAFORM_ACTION == 'apply' }}
+      run: terraform plan -out=tfplan -input=false -var-file="./${{ steps.var.outputs.TFVARS_NAME }}"
+      shell: bash
+      working-directory: ${{ inputs.entrypoint }}
+
+    - name: Apply
+      if: ${{ inputs.TERRAFORM_ACTION == 'apply' }}
+      run: terraform apply -input=false tfplan
+      shell: bash
+      working-directory: ${{ inputs.entrypoint }}
+
+    - name: Destroy
+      if: ${{ inputs.TERRAFORM_ACTION == 'destroy' }}
+      run: terraform apply -destroy -input=false -auto-approve -var-file="./${{ steps.var.outputs.TFVARS_NAME }}"
+      shell: bash
+      working-directory: ${{ inputs.entrypoint }}
+
+    - name: Cleanup files
+      if: always()
+      run: |
+        rm -f "tfplan"
+        rm -f "backend.vars"
+        rm -f "${{ steps.var.outputs.TFVARS_NAME }}"
+      shell: bash
+      working-directory: ${{ inputs.entrypoint }}
+
+    - name: Lock network ACLs
+      if: always()
+      uses: azure/cli@v2
+      with:
+        azcliversion: 2.64.0
+        inlineScript: |
+          az keyvault update \
+            --resource-group "${{ inputs.AZURE_KEYVAULT_TFVARS_RESOURCE_GROUP }}" \
+            --name "${{ inputs.AZURE_KEYVAULT_TFVARS_NAME }}" \
+            --default-action Deny \
+            --output none &&
+          az storage account update \
+            --resource-group "${{ inputs.TERRAFORM_STATE_RESOURCE_GROUP }}" \
+            --name "${{ inputs.TERRAFORM_STATE_STORAGE_ACCOUNT_NAME }}" \
+            --default-action Deny \
+            --output none && echo "[i] Waiting 30s for network ACLs to update" && sleep 30
