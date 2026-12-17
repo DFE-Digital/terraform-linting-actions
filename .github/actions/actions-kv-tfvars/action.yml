@@ -62,13 +62,13 @@ runs:
         ENVIRONMENT=${INPUT_ENVIRONMENT:-"development"}
         DOTFILE_VERSION=$(cat .terraform-version)
         case "$ENVIRONMENT" in
-          "development")
+          "development" | "dev")
             TF_WORKSPACE="Dev"
             ;;
           "test")
             TF_WORKSPACE="Test"
             ;;
-          "production")
+          "production" | "prod")
             TF_WORKSPACE="Prod"
             ;;
           *)
